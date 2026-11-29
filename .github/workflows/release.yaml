@@ -89,6 +89,9 @@ jobs:
     name: Publish
     needs: Build
     runs-on: ubuntu-latest
+    # 创建 Release 需要写权限；仅授予发布 job，遵循最小权限原则
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
