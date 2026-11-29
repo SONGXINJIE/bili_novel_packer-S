@@ -123,4 +123,6 @@ jobs:
           artifacts: /tmp/artifacts/final/*
           artifactErrorsFailBuild: true
           replacesArtifacts: true
-          prerelease: true
+          # 预发布标识判断：tag 含 "-"（如 v0.2.51-beta.1）视为预发布，
+          # 纯版本号（如 v0.2.50）自动发布为正式版
+          prerelease: ${{ contains(github.ref_name, '-') }}
