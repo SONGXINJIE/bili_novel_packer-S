@@ -29,27 +29,25 @@ jobs:
       version: ${{ steps.get_version.outputs.version }}
       date: ${{ steps.get_version.outputs.date}}
     runs-on: ${{ matrix.os }}
-    env:
-      FLUTTER_VERSION: 3.44.3
     steps:
       # Checkout branch
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Setup Flutter
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2.16.0
+      # 本项目是纯 Dart 项目，直接用官方 Dart 工具链。
+      # 若用 flutter-action，dart 命令可能解析到 runner 预装的旧版 Dart，
+      # 导致 SDK 约束 (>=3.11.0) 不满足而构建失败。
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: 'stable'
-          cache: true
+          sdk: stable
 
-      # Flutter Pub Get
-      - name: Flutter Pub Get
+      # Dart Pub Get
+      - name: Dart Pub Get
         run: |
           git config --global core.longpaths true
-          flutter doctor -v
-          flutter pub get
+          dart --version
+          dart pub get
 
       # Get app version
       - name: Get app version
