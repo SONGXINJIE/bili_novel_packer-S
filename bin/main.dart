@@ -9,7 +9,7 @@ import 'package:bili_novel_packer/logger.dart';
 import 'package:bili_novel_packer/novel_packer.dart';
 import 'package:bili_novel_packer/pack_option.dart';
 
-const String gitUrl = "https://github.com/Montaro2017/bili_novel_packer";
+const String gitUrl = "https://github.com/SONGXINJIE/bili_novel_packer-s";
 const String version = "0.2.50";
 
 List<LightNovelSource> sources = [
