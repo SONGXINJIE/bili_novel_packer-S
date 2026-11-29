@@ -1,0 +1,23 @@
+# Files and directories created by pub.
+.dart_tool/
+.packages
+.idea/
+
+# Conventional directory for build output.
+build/
+
+# 运行时缓存与打包产物（可重新生成，不纳入版本控制）
+cache/
+*.epub
+*.epub.tmp
+pack-report.json
+
+# 运行日志
+bili_novel.log
+
+# AI 工具与临时截图目录
+.claude/
+.screenshots/
+
+# IDE 模块文件
+*.iml

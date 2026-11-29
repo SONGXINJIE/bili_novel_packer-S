@@ -1,0 +1,22 @@
+---
+name: Bug report
+about: Create a report to help us improve
+title: "[BUG] 在此输入问题描述"
+labels: bug
+assignees: SONGXINJIE
+
+---
+
+### 使用版本
+使用版本:  (请使用最新版尝试是否仍有问题)
+
+### 复现步骤
+
+1. 输入网址：
+2. 选择分卷：
+3. 报错信息：
+```
+报错信息粘贴在此处
+```
+
+如果闪退请使用CMD执行exe文件重复闪退操作，最后可以看到错误信息

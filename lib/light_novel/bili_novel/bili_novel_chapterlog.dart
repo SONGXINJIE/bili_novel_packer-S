@@ -1,0 +1,632 @@
+import 'package:html/dom.dart';
+import 'package:synchronized/synchronized.dart';
+
+typedef BiliChapterLogLoader = Future<String> Function(String url);
+
+class BiliChapterLogResolver {
+  final BiliChapterLogLoader loadScript;
+
+  final Lock _lock = Lock();
+  final Map<String, BiliChapterLogTemplate> _templateCache = {};
+
+  BiliChapterLogResolver({
+    required this.loadScript,
+  });
+
+  Future<Map<String, int>?> getShuffleParams(String domain, Document doc) async {
+    var script = doc.querySelectorAll("script").where((s) {
+      String? src = s.attributes["src"];
+      Uri? uri = src == null ? null : Uri.tryParse(src);
+      return uri != null && uri.path.split('/').last == 'chapterlog.js';
+    }).firstOrNull;
+    if (script == null) {
+      return null;
+    }
+
+    int? chapterId = int.tryParse(
+      RegExp(
+            r'''["']?chapterid["']?\s*:\s*["'](\d+)["']''',
+          ).firstMatch(doc.outerHtml)?.group(1) ??
+          '',
+    );
+    if (chapterId == null) {
+      throw FormatException(
+        'chapterlog.js is present but the chapter ID is missing or invalid',
+      );
+    }
+
+    String jsSrc = script.attributes["src"]!;
+    String scriptUrl = Uri.parse(domain).resolve(jsSrc).toString();
+    BiliChapterLogTemplate template = await _getTemplate(scriptUrl);
+    return template.toShuffleParams(chapterId);
+  }
+
+  Future<BiliChapterLogTemplate> _getTemplate(String scriptUrl) {
+    return _lock.synchronized(() async {
+      if (_templateCache.containsKey(scriptUrl)) {
+        return _templateCache[scriptUrl]!;
+      }
+
+      String js;
+      try {
+        js = await loadScript(scriptUrl);
+      } catch (e) {
+        throw Exception("failed to load chapterlog.js: $scriptUrl, $e");
+      }
+
+      BiliChapterLogTemplate? template = BiliChapterLogTemplate.tryParse(js);
+      if (template == null) {
+        throw Exception("failed to parse chapterlog.js: $scriptUrl");
+      }
+
+      _templateCache[scriptUrl] = template;
+      return template;
+    });
+  }
+}
+
+class BiliChapterLogTemplate {
+  static const int _defaultFixedLength = 20;
+  static final RegExp _fixedLengthStartPattern = RegExp(
+    r'if\s*\(\s*[_$a-zA-Z0-9]+\s*>\s*',
+  );
+  static final RegExp _seedExpressionPattern = RegExp(
+    r'=\s*(.+?Number\s*\(\s*chapterId\s*\).+?)\s*;',
+  );
+  static final RegExp _lcgExpressionPattern = RegExp(
+    r'=\s*(\(\s*[_$a-zA-Z0-9]+\s*\*.+?\)\s*%\s*.+?)\s*;',
+  );
+  static final RegExp _obfuscatedSeedPattern = RegExp(
+    r'var\s+[_$a-zA-Z0-9]+\s*=\s*[^;]*?Number\s*\(\s*[_$a-zA-Z0-9]+\s*\)\s*,\s*([^,)]+?)\s*\)\s*,\s*([^,)]+?)\s*\)\s*,',
+  );
+  static final RegExp _obfuscatedLcgPattern = RegExp(
+    r'([_$a-zA-Z0-9]+)\s*=\s*[^;]*?\(\s*\1\s*,\s*([^,)]+?)\s*\)\s*,\s*([^,)]+?)\s*\)\s*,\s*([^;)]+?)\s*\)\s*;',
+  );
+
+  // 新版（2026-11 起）javascript-obfuscator 字符串数组混淆格式。
+  // 变量名随机化，数字被拆成十六进制算术表达式，只能依赖语句结构匹配：
+  // 1. LCG 自增语句: seed=(seed*(a表达式)+(c表达式))%(mod表达式);
+  // 2. 种子语句: seed=Number(chapterId变量)*(乘数表达式)+(偏移表达式)
+  // 3. 固定段落数: LCG 语句之前最近的一条 var X=纯数字表达式;
+  static final RegExp _stringArrayLcgPattern = RegExp(
+    r'=\s*\(\s*([_$a-zA-Z][_$a-zA-Z0-9]*)\s*\*\s*\(([^()]*)\)\s*\+\s*\(([^()]*)\)\s*\)\s*%\s*\(([^()]*)\)\s*;',
+  );
+  static final RegExp _stringArraySeedPattern = RegExp(
+    r'=\s*Number\(\s*([_$a-zA-Z][_$a-zA-Z0-9]*)\s*\)\s*\*\s*\(([^()]*)\)\s*\+\s*\(([^()]*)\)',
+  );
+  // 注意：表达式字符类必须包含十六进制字母 a-f（如 0x1a19），否则匹配会在
+  // 含这些字母的常量处中断
+  static final RegExp _stringArrayNumericVarPattern = RegExp(
+    r'var\s+[_$a-zA-Z][_$a-zA-Z0-9]*\s*=\s*([0-9a-fxA-F+\-*/ ]+);',
+  );
+
+  // 混淆块里固定段落数声明紧邻 shuffle 函数定义（距 LCG 语句数百字符），
+  // 3000 字符窗口可排除文件前部非混淆区域的普通数字声明（如 hisBookMax=100）。
+  static const int _fixedLengthSearchWindow = 3000;
+
+  final int fixedLength;
+  final int seedMultiplier;
+  final int seedOffset;
+  final int a;
+  final int c;
+  final int mod;
+
+  const BiliChapterLogTemplate({
+    required this.fixedLength,
+    required this.seedMultiplier,
+    required this.seedOffset,
+    required this.a,
+    required this.c,
+    required this.mod,
+  });
+
+  @override
+  String toString() {
+    return 'BiliChapterLogTemplate('
+        'fixedLength: $fixedLength, '
+        'seedMultiplier: $seedMultiplier, '
+        'seedOffset: $seedOffset, '
+        'a: $a, '
+        'c: $c, '
+        'mod: $mod'
+        ')';
+  }
+
+  Map<String, int> toShuffleParams(int chapterId) {
+    return {
+      "fixedLength": fixedLength,
+      "seed": chapterId * seedMultiplier + seedOffset,
+      "a": a,
+      "c": c,
+      "mod": mod,
+    };
+  }
+
+  static BiliChapterLogTemplate? tryParse(String js) {
+    BiliChapterLogTemplate? plainTemplate = _tryParsePlain(js);
+    if (plainTemplate != null) {
+      return plainTemplate;
+    }
+
+    BiliChapterLogTemplate? obfuscatedTemplate = _tryParseObfuscated(js);
+    if (obfuscatedTemplate != null) {
+      return obfuscatedTemplate;
+    }
+
+    return _tryParseStringArrayObfuscated(js);
+  }
+
+  static BiliChapterLogTemplate? _tryParsePlain(String js) {
+    String? fixedLengthExpression = _extractTrailingExpression(
+      js,
+      _fixedLengthStartPattern,
+      ')',
+    );
+    RegExpMatch? seedMatch = _seedExpressionPattern.firstMatch(js);
+    RegExpMatch? lcgMatch = _lcgExpressionPattern.firstMatch(js);
+    if (fixedLengthExpression == null ||
+        seedMatch == null ||
+        lcgMatch == null) {
+      return null;
+    }
+
+    int? fixedLength = _evalIntExpression(
+      _stripOuterParentheses(fixedLengthExpression),
+    );
+    ({int multiplier, int offset})? seedParams = _parseSeedExpression(
+      seedMatch.group(1),
+    );
+    ({int a, int c, int mod})? lcgParams = _parseLcgExpression(
+      lcgMatch.group(1),
+    );
+    if (fixedLength == null || seedParams == null || lcgParams == null) {
+      return null;
+    }
+
+    return BiliChapterLogTemplate(
+      fixedLength: fixedLength,
+      seedMultiplier: seedParams.multiplier,
+      seedOffset: seedParams.offset,
+      a: lcgParams.a,
+      c: lcgParams.c,
+      mod: lcgParams.mod,
+    );
+  }
+
+  static BiliChapterLogTemplate? _tryParseObfuscated(String js) {
+    ({int multiplier, int offset})? seedParams = _parseObfuscatedSeedExpression(
+      js,
+    );
+    ({int a, int c, int mod})? lcgParams = _parseObfuscatedLcgExpression(js);
+    if (seedParams == null || lcgParams == null) {
+      return null;
+    }
+
+    return BiliChapterLogTemplate(
+      fixedLength: _defaultFixedLength,
+      seedMultiplier: seedParams.multiplier,
+      seedOffset: seedParams.offset,
+      a: lcgParams.a,
+      c: lcgParams.c,
+      mod: lcgParams.mod,
+    );
+  }
+
+  /// 解析 javascript-obfuscator 字符串数组混淆格式（2026-11 站点新版本）。
+  ///
+  /// 混淆器把常量拆成等价的十六进制算术表达式（如 `(-0x1b73*-0x1+-0x161*0x11+0x102a*0x2)`），
+  /// 现有 [_ChapterLogExpressionParser] 可直接求值，只需按语句结构定位表达式。
+  static BiliChapterLogTemplate? _tryParseStringArrayObfuscated(String js) {
+    RegExpMatch? lcgMatch = _stringArrayLcgPattern.firstMatch(js);
+    if (lcgMatch == null) {
+      return null;
+    }
+
+    int? a = _evalIntExpression(lcgMatch.group(2));
+    int? c = _evalIntExpression(lcgMatch.group(3));
+    int? mod = _evalIntExpression(lcgMatch.group(4));
+    if (a == null || c == null || mod == null) {
+      return null;
+    }
+    if (a <= 0 || c < 0 || mod <= a || mod <= c) {
+      return null;
+    }
+
+    RegExpMatch? seedMatch = _stringArraySeedPattern.firstMatch(js);
+    if (seedMatch == null) {
+      return null;
+    }
+    int? seedMultiplier = _evalIntExpression(seedMatch.group(2));
+    int? seedOffset = _evalIntExpression(seedMatch.group(3));
+    if (seedMultiplier == null || seedOffset == null) {
+      return null;
+    }
+    if (seedMultiplier <= 0 || seedOffset < 0) {
+      return null;
+    }
+
+    int? fixedLength = _findFixedLengthBefore(js, lcgMatch.start);
+    if (fixedLength == null) {
+      return null;
+    }
+
+    return BiliChapterLogTemplate(
+      fixedLength: fixedLength,
+      seedMultiplier: seedMultiplier,
+      seedOffset: seedOffset,
+      a: a,
+      c: c,
+      mod: mod,
+    );
+  }
+
+  /// 固定段落数是 LCG 语句之前（限定窗口内）最近的一条纯数字 var 声明。
+  ///
+  /// 假设前提：混淆块中阈值声明紧邻 shuffle 函数定义。若站点再次变更结构
+  /// 导致解析失败，resolver 会抛出明确异常而非静默还原错误内容。
+  static int? _findFixedLengthBefore(String js, int lcgStart) {
+    RegExpMatch? match;
+    for (final RegExpMatch m in _stringArrayNumericVarPattern.allMatches(js)) {
+      if (m.start >= lcgStart) {
+        break;
+      }
+      if (lcgStart - m.start > _fixedLengthSearchWindow) {
+        continue;
+      }
+      match = m;
+    }
+    if (match == null) {
+      return null;
+    }
+    return _evalIntExpression(match.group(1));
+  }
+
+  static int? _evalIntExpression(String? expression) {
+    if (expression == null) {
+      return null;
+    }
+
+    try {
+      return _ChapterLogExpressionParser(expression).parse();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static ({int multiplier, int offset})? _parseSeedExpression(String? expr) {
+    if (expr == null) {
+      return null;
+    }
+
+    int? offset = _evalExpressionWithVariables(expr, {
+      'chapterId': 0,
+    });
+    int? oneValue = _evalExpressionWithVariables(expr, {
+      'chapterId': 1,
+    });
+    if (offset == null || oneValue == null) {
+      return null;
+    }
+
+    return (multiplier: oneValue - offset, offset: offset);
+  }
+
+  static ({int multiplier, int offset})? _parseObfuscatedSeedExpression(
+    String js,
+  ) {
+    for (final match in _obfuscatedSeedPattern.allMatches(js)) {
+      int? multiplier = _evalIntExpression(match.group(1));
+      int? offset = _evalIntExpression(match.group(2));
+      if (multiplier == null || offset == null) {
+        continue;
+      }
+      if (multiplier <= 0 || offset < 0) {
+        continue;
+      }
+      return (multiplier: multiplier, offset: offset);
+    }
+    return null;
+  }
+
+  static ({int a, int c, int mod})? _parseLcgExpression(String? expr) {
+    if (expr == null) {
+      return null;
+    }
+
+    List<String> modParts = _splitTopLevel(expr, '%');
+    if (modParts.length != 2) {
+      return null;
+    }
+
+    int? mod = _evalIntExpression(modParts[1]);
+    if (mod == null) {
+      return null;
+    }
+
+    String left = _stripOuterParentheses(modParts[0]);
+    String? variableName = _firstIdentifier(left);
+    if (variableName == null) {
+      return null;
+    }
+
+    int? c = _evalExpressionWithVariables(left, {
+      variableName: 0,
+    });
+    int? oneValue = _evalExpressionWithVariables(left, {
+      variableName: 1,
+    });
+    if (c == null || oneValue == null) {
+      return null;
+    }
+
+    return (a: oneValue - c, c: c, mod: mod);
+  }
+
+  static ({int a, int c, int mod})? _parseObfuscatedLcgExpression(String js) {
+    for (final match in _obfuscatedLcgPattern.allMatches(js)) {
+      int? a = _evalIntExpression(match.group(2));
+      int? c = _evalIntExpression(match.group(3));
+      int? mod = _evalIntExpression(match.group(4));
+      if (a == null || c == null || mod == null) {
+        continue;
+      }
+      if (a <= 0 || c < 0 || mod <= a || mod <= c) {
+        continue;
+      }
+      return (a: a, c: c, mod: mod);
+    }
+    return null;
+  }
+
+  static int? _evalExpressionWithVariables(
+    String expression,
+    Map<String, int> variables,
+  ) {
+    String normalized = expression;
+    for (var entry in variables.entries) {
+      normalized = normalized.replaceAll(
+        RegExp('Number\\s*\\(\\s*${entry.key}\\s*\\)'),
+        entry.value.toString(),
+      );
+      normalized = normalized.replaceAll(
+        RegExp('\\b${entry.key}\\b'),
+        entry.value.toString(),
+      );
+    }
+    return _evalIntExpression(normalized);
+  }
+
+  static List<String> _splitTopLevel(String expression, String operator) {
+    List<String> parts = [];
+    int start = 0;
+    int depth = 0;
+    for (int i = 0; i < expression.length; i++) {
+      String char = expression[i];
+      if (char == '(') {
+        depth++;
+        continue;
+      }
+      if (char == ')') {
+        depth--;
+        continue;
+      }
+      if (depth == 0 && expression.startsWith(operator, i)) {
+        parts.add(expression.substring(start, i).trim());
+        start = i + operator.length;
+        i += operator.length - 1;
+      }
+    }
+    parts.add(expression.substring(start).trim());
+    return parts;
+  }
+
+  static String _stripOuterParentheses(String expression) {
+    String value = expression.trim();
+    while (value.startsWith('(') && value.endsWith(')')) {
+      int depth = 0;
+      bool wrapsWholeExpression = true;
+      for (int i = 0; i < value.length; i++) {
+        String char = value[i];
+        if (char == '(') {
+          depth++;
+        } else if (char == ')') {
+          depth--;
+          if (depth == 0 && i != value.length - 1) {
+            wrapsWholeExpression = false;
+            break;
+          }
+        }
+      }
+      if (!wrapsWholeExpression) {
+        return value;
+      }
+      value = value.substring(1, value.length - 1).trim();
+    }
+    return value;
+  }
+
+  static String? _firstIdentifier(String expression) {
+    RegExpMatch? match = RegExp(r'[_$a-zA-Z][_$a-zA-Z0-9]*').firstMatch(
+      expression,
+    );
+    return match?.group(0);
+  }
+
+  static String? _extractTrailingExpression(
+    String source,
+    RegExp startPattern,
+    String terminator,
+  ) {
+    RegExpMatch? match = startPattern.firstMatch(source);
+    if (match == null) {
+      return null;
+    }
+
+    int start = match.end;
+    int depth = 0;
+    for (int i = start; i < source.length; i++) {
+      String char = source[i];
+      if (char == '(') {
+        depth++;
+        continue;
+      }
+      if (char == ')') {
+        if (depth == 0 && terminator == ')') {
+          return source.substring(start, i).trim();
+        }
+        depth--;
+        continue;
+      }
+      if (depth == 0 && char == terminator) {
+        return source.substring(start, i).trim();
+      }
+    }
+    return null;
+  }
+}
+
+class _ChapterLogExpressionParser {
+  final String source;
+  int _index = 0;
+
+  _ChapterLogExpressionParser(this.source);
+
+  int parse() {
+    int value = _parseBitwiseXor();
+    _skipWhitespace();
+    if (_index != source.length) {
+      throw FormatException('Unexpected token', source, _index);
+    }
+    return value;
+  }
+
+  int _parseBitwiseXor() {
+    int value = _parseShift();
+    while (true) {
+      _skipWhitespace();
+      if (!_match('^')) {
+        return value;
+      }
+      value ^= _parseShift();
+    }
+  }
+
+  int _parseShift() {
+    int value = _parseAddSub();
+    while (true) {
+      _skipWhitespace();
+      if (_match('<<')) {
+        value <<= _parseAddSub();
+        continue;
+      }
+      if (_match('>>>') || _match('>>')) {
+        value >>= _parseAddSub();
+        continue;
+      }
+      return value;
+    }
+  }
+
+  int _parseAddSub() {
+    int value = _parseMulDivMod();
+    while (true) {
+      _skipWhitespace();
+      if (_match('+')) {
+        value += _parseMulDivMod();
+        continue;
+      }
+      if (_match('-')) {
+        value -= _parseMulDivMod();
+        continue;
+      }
+      return value;
+    }
+  }
+
+  int _parseMulDivMod() {
+    int value = _parseUnary();
+    while (true) {
+      _skipWhitespace();
+      if (_match('*')) {
+        value *= _parseUnary();
+        continue;
+      }
+      if (_match('/')) {
+        value ~/= _parseUnary();
+        continue;
+      }
+      if (_match('%')) {
+        value %= _parseUnary();
+        continue;
+      }
+      return value;
+    }
+  }
+
+  int _parseUnary() {
+    _skipWhitespace();
+    if (_match('+')) {
+      return _parseUnary();
+    }
+    if (_match('-')) {
+      return -_parseUnary();
+    }
+    if (_match('~')) {
+      return ~_parseUnary();
+    }
+    return _parsePrimary();
+  }
+
+  int _parsePrimary() {
+    _skipWhitespace();
+    if (_match('(')) {
+      int value = _parseBitwiseXor();
+      _skipWhitespace();
+      if (!_match(')')) {
+        throw FormatException('Missing closing parenthesis', source, _index);
+      }
+      return value;
+    }
+
+    int start = _index;
+    while (_index < source.length && _isNumberChar(source.codeUnitAt(_index))) {
+      _index++;
+    }
+    if (start == _index) {
+      throw FormatException('Expected number', source, _index);
+    }
+
+    String token = source.substring(start, _index);
+    if (token.startsWith('0x') || token.startsWith('0X')) {
+      return int.parse(token.substring(2), radix: 16);
+    }
+    return int.parse(token);
+  }
+
+  bool _isNumberChar(int codeUnit) {
+    return (codeUnit >= 48 && codeUnit <= 57) ||
+        (codeUnit >= 65 && codeUnit <= 70) ||
+        (codeUnit >= 97 && codeUnit <= 102) ||
+        codeUnit == 120 ||
+        codeUnit == 88;
+  }
+
+  bool _match(String value) {
+    if (source.startsWith(value, _index)) {
+      _index += value.length;
+      return true;
+    }
+    return false;
+  }
+
+  void _skipWhitespace() {
+    while (_index < source.length) {
+      int codeUnit = source.codeUnitAt(_index);
+      if (codeUnit == 32 || codeUnit == 9 || codeUnit == 10 || codeUnit == 13) {
+        _index++;
+        continue;
+      }
+      return;
+    }
+  }
+}
