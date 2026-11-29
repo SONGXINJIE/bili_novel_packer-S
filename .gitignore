@@ -7,7 +7,8 @@
 build/
 
 # 运行时缓存与打包产物（可重新生成，不纳入版本控制）
-cache/
+# 注意：必须用前导斜杠锚定仓库根目录，否则会误匹配 lib/cache 等源码目录
+/cache/
 *.epub
 *.epub.tmp
 pack-report.json
